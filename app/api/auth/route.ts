@@ -1,179 +1,80 @@
-import { NextResponse } from 'next/server'
+import { NextRequest, NextResponse } from 'next/server'
+import { ADMIN_ID, identity } from '@/lib/identity'
+import { ledger } from '@/lib/ledger'
+import { accountBalance, listUsers } from './accounts'
 
-const APP_TOKEN = 'JhA1whlyBiVg7nkaJxzcqyk3nYf'
-const TABLE_ID = 'tblUkpm8W8KFEZZc'
-const FIELD_EMAIL = '邮箱'
-const FIELD_PASSWORD = '密码'
-const FIELD_NAME = '账号名'
-const FIELD_CREDITS = '积分'
+export const dynamic = 'force-dynamic'
+const headers = { 'Cache-Control': 'private, no-store' }
+const error = (message: string, status: number) =>
+  NextResponse.json({ success: false, error: message }, { status, headers })
 
-const APP_ID = process.env.FEISHU_APP_ID
-const APP_SECRET = process.env.FEISHU_APP_SECRET
+export async function GET(req: NextRequest) {
+  const actor = await identity(req)
+  if (!actor) return error('请先登录', 401)
+  if (actor.id !== ADMIN_ID) return error('仅管理员可查看', 403)
+  const action = req.nextUrl.searchParams.get('action')
+  if (action !== 'reports' && action !== 'ranking') return error('未知操作', 400)
 
-let cachedToken: string | null = null
-let tokenExpire = 0
-
-// 处理飞书字段值（可能是字符串或数组格式）
-function extractFieldValue(field: any): string {
-  if (!field) return ''
-  if (typeof field === 'string') return field
-  if (Array.isArray(field) && field.length > 0) {
-    if (field[0]?.text) return field[0].text
-    return String(field[0])
-  }
-  return String(field)
-}
-
-async function getAccessToken() {
-  const now = Date.now()
-  if (cachedToken && tokenExpire > now + 300000) {
-    return cachedToken
-  }
-  const res = await fetch('https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ app_id: APP_ID, app_secret: APP_SECRET })
-  })
-  const data = await res.json()
-  if (data.tenant_access_token) {
-    cachedToken = data.tenant_access_token
-    tokenExpire = now + (data.expire - 300) * 1000
-    return cachedToken
-  }
-  throw new Error('Failed to get access token')
-}
-
-async function queryUsers() {
-  const token = await getAccessToken()
-  let allRecords: any[] = []
-  let pageToken: string | null = null
-
-  do {
-    let url = `https://open.feishu.cn/open-apis/bitable/v1/apps/${APP_TOKEN}/tables/${TABLE_ID}/records?page_size=100`
-    if (pageToken) url += `&page_token=${pageToken}`
-
-    const res = await fetch(url, {
-      headers: { 'Authorization': 'Bearer ' + token }
-    })
-    const data = await res.json()
-    if (!res.ok || data.code) {
-      throw new Error(data.msg || '飞书用户表读取失败')
+  try {
+    if (action === 'ranking') {
+      const range = req.nextUrl.searchParams.get('range')
+      if (range !== 'today' && range !== 'yesterday' && range !== '7' && range !== '30' && range !== 'all') {
+        return error('请选择有效的统计时段', 400)
+      }
+      const { rows, since, until, pendingSync } = await ledger({ action: 'ranking', range })
+      return NextResponse.json({ success: true, rows, since, until, pendingSync }, { headers })
     }
-    if (data.data?.items) {
-      allRecords.push(...data.data.items)
-    }
-    pageToken = data.data?.page_token || null
-  } while (pageToken)
-
-  return allRecords
-}
-
-async function updateUserCredits(recordId: string, credits: number) {
-  const token = await getAccessToken()
-  const res = await fetch(`https://open.feishu.cn/open-apis/bitable/v1/apps/${APP_TOKEN}/tables/${TABLE_ID}/records/${recordId}`, {
-    method: 'PUT',
-    headers: {
-      'Authorization': 'Bearer ' + token,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({ fields: { [FIELD_CREDITS]: credits } })
-  })
-  const data = await res.json()
-  if (!res.ok || data.code) {
-    throw new Error(data.msg || '飞书积分写回失败')
+    const { ledgerUrl, dailyUrl } = await ledger({ action: 'reports' })
+    return NextResponse.json({ success: true, ledgerUrl, dailyUrl }, { headers })
+  } catch {
+    return error('积分报表暂不可用，请稍后重试', 503)
   }
 }
 
-export async function POST(req: Request) {
-  const { action, email, password, credits } = await req.json()
+export async function POST(req: NextRequest) {
+  const actor = await identity(req)
+  if (!actor) return error('请先登录', 401)
+  if (req.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+    return error('请使用 JSON 请求', 415)
+  }
+  const body = await req.json().catch(() => null)
+  if (!body || typeof body.action !== 'string') return error('请求参数有误', 400)
+  const { action, id, amount, requestId } = body
+  const admin = actor.id === ADMIN_ID
 
   try {
     if (action === 'getCredits') {
-      const records = await queryUsers()
-      const user = records.find((r: any) =>
-        extractFieldValue(r.fields[FIELD_EMAIL]).trim().toLowerCase() === email.trim().toLowerCase()
-      )
-      if (user) {
-        return NextResponse.json({ credits: Number(extractFieldValue(user.fields[FIELD_CREDITS])) || 0 })
-      }
-      return NextResponse.json({ credits: 0 })
+      const credits = admin ? -1 : await accountBalance(actor.id, actor.email)
+      if (credits === null) return error('账号已变更，请重新登录', 401)
+      return NextResponse.json({ success: true, credits }, { headers })
     }
 
-    if (action === 'deductCredits') {
-      const records = await queryUsers()
-      const user = records.find((r: any) =>
-        extractFieldValue(r.fields[FIELD_EMAIL]).trim().toLowerCase() === email.trim().toLowerCase()
-      )
-      if (!user) return NextResponse.json({ error: '用户不存在' }, { status: 400 })
+    // Old clients used to issue debit and refund requests from the browser.
+    if (action === 'deductCredits' || (action === 'addCredits' && !id)) {
+      return error('页面已更新，请刷新后重新操作', 410)
+    }
+    if (!admin) return error('仅管理员可操作', 403)
 
-      const currentCredits = Number(extractFieldValue(user.fields[FIELD_CREDITS])) || 0
-      const deductAmount = Number(credits)
-      if (currentCredits < deductAmount) {
-        return NextResponse.json({ error: '积分不足', credits: currentCredits }, { status: 400 })
-      }
-
-      const newCredits = currentCredits - deductAmount
-      await updateUserCredits(user.record_id, newCredits)
-      return NextResponse.json({ success: true, credits: newCredits })
+    if (action === 'listUsers') {
+      return NextResponse.json({ success: true, users: await listUsers() }, { headers })
     }
 
     if (action === 'addCredits') {
-      const records = await queryUsers()
-      const user = records.find((r: any) =>
-        extractFieldValue(r.fields[FIELD_EMAIL]).trim().toLowerCase() === email.trim().toLowerCase()
-      )
-      if (!user) return NextResponse.json({ error: '用户不存在' }, { status: 400 })
-
-      const currentCredits = Number(extractFieldValue(user.fields[FIELD_CREDITS])) || 0
-      const newCredits = currentCredits + Number(credits)
-      await updateUserCredits(user.record_id, newCredits)
-      return NextResponse.json({ success: true, credits: newCredits })
-    }
-
-    if (action === 'listUsers') {
-      const records = await queryUsers()
-      const users = records.map((r: any) => ({
-        email: extractFieldValue(r.fields[FIELD_EMAIL]),
-        name: extractFieldValue(r.fields[FIELD_NAME]),
-        credits: Number(extractFieldValue(r.fields[FIELD_CREDITS])) || 0
-      }))
-      return NextResponse.json({ users })
-    }
-
-    if (action === 'debugFeishu') {
-      const records = await queryUsers()
-      return NextResponse.json({
-        total: records.length,
-        fields: records.length > 0 ? Object.keys(records[0].fields) : [],
-        sample: records.length > 0 ? {
-          record_id: records[0].record_id,
-          fields: records[0].fields
-        } : null
-      })
-    }
-
-    if (action === 'login') {
-      const records = await queryUsers()
-      const user = records.find((r: any) =>
-        extractFieldValue(r.fields[FIELD_EMAIL]).trim().toLowerCase() === email.trim().toLowerCase()
-      )
-      if (!user) return NextResponse.json({ success: false, error: '用户不存在' }, { status: 400 })
-
-      const storedPassword = extractFieldValue(user.fields[FIELD_PASSWORD]) || '123456'
-      if (password !== storedPassword) {
-        return NextResponse.json({ success: false, error: '密码错误' }, { status: 400 })
+      if (typeof id !== 'string' || !/^rec[A-Za-z0-9]+$/.test(id) ||
+          !Number.isSafeInteger(amount) || amount <= 0 ||
+          typeof requestId !== 'string' ||
+          !/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(requestId)) {
+        return error('请选择有效账号并输入正整数积分', 400)
       }
-
-      return NextResponse.json({
-        success: true,
-        email: extractFieldValue(user.fields[FIELD_EMAIL]),
-        name: extractFieldValue(user.fields[FIELD_NAME]),
-        credits: Number(extractFieldValue(user.fields[FIELD_CREDITS])) || 0
-      })
+      const { credits } = await ledger({ action: 'topup', uid: id, amount, requestId })
+      if (typeof credits !== 'number') throw new Error('充值状态待确认')
+      return NextResponse.json({ success: true, credits }, { headers })
     }
 
-    return NextResponse.json({ error: '未知操作' }, { status: 400 })
-  } catch (err) {
-    return NextResponse.json({ error: String(err) }, { status: 500 })
+    return error('未知操作', 400)
+  } catch {
+    return error(action === 'addCredits'
+      ? '充值未确认，请先刷新余额和流水，避免重复充值'
+      : '账号服务暂不可用，请稍后重试', 503)
   }
 }

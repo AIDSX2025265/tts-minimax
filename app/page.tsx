@@ -1,7 +1,7 @@
 'use client'
 
 import { signIn, signOut, useSession } from 'next-auth/react'
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 
 const MALE_VOICES = [
   { id: 'achuan_voice_003', name: '温暖男声', preview: '/previews/achuan_voice_003.mp3' },
@@ -43,6 +43,10 @@ interface AudioItem {
 
 export default function Home() {
   const { data: session } = useSession()
+  const userId = session?.user && 'id' in session.user ? session.user.id : null
+  const isAdmin = userId === 'test-admin'
+  const generating = useRef(false)
+  const balanceRequest = useRef<AbortController | null>(null)
   const [text, setText] = useState('')
   const [audioUrl, setAudioUrl] = useState('')
   const [loading, setLoading] = useState(false)
@@ -53,13 +57,15 @@ export default function Home() {
   const [voice, setVoice] = useState('achuan_voice_003')
   const [voiceType, setVoiceType] = useState<'male' | 'female'>('female')
   const [speed, setSpeed] = useState(1)
-  const [credits, setCredits] = useState(0)
+  const [credits, setCredits] = useState<number | null>(null)
+  const [balanceVersion, setBalanceVersion] = useState(0)
   const [playingVoice, setPlayingVoice] = useState<string | null>(null)
 
   // 使用 speech-2.6-hd 最新高清模型，单字消耗 1.3 积分
-  const COST_RATE = 1.3
+  const COST_PER_TEN = 13
   const charCount = text.length
-  const costCredits = Math.ceil(charCount * COST_RATE)
+  const costCredits = isAdmin ? 0 : Math.ceil(charCount * COST_PER_TEN / 10)
+  const overLimit = charCount > 1000
 
   useEffect(() => {
     const savedAudios = localStorage.getItem('savedAudios')
@@ -73,10 +79,25 @@ export default function Home() {
   }, [])
 
   useEffect(() => {
-    if (session?.user?.email) {
-      fetchCredits(session.user.email)
-    }
-  }, [session])
+    setCredits(null)
+    if (!userId || isAdmin) return
+    const controller = new AbortController()
+    balanceRequest.current = controller
+    fetch('/api/auth', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'getCredits' }),
+      signal: controller.signal
+    }).then(async res => {
+      const data = await res.json()
+      if (res.ok && !controller.signal.aborted && !generating.current && Number.isFinite(data.credits)) {
+        setCredits(data.credits)
+      }
+    }).catch(() => {
+      // Leave the balance unknown instead of reporting a false zero.
+    })
+    return () => controller.abort()
+  }, [userId, isAdmin, balanceVersion])
 
   useEffect(() => {
     if (voiceType === 'male' && MALE_VOICES.length > 0) {
@@ -86,92 +107,45 @@ export default function Home() {
     }
   }, [voiceType])
 
-  const fetchCredits = async (email: string): Promise<number> => {
-    try {
-      const res = await fetch('/api/auth', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'getCredits', email })
-      })
-      const data = await res.json()
-      if (data.credits !== undefined) {
-        setCredits(data.credits)
-        return data.credits
-      }
-    } catch (e) {
-      console.error('Failed to fetch credits', e)
-    }
-    return 0
-  }
-
   const generateAudio = async () => {
-    if (!text.trim()) return
-    const isTest = session?.user?.email === 'test@example.com'
-
+    if (!text.trim() || overLimit || generating.current || !userId) return
+    generating.current = true
+    balanceRequest.current?.abort()
     setLoading(true)
     try {
-      if (!isTest) {
-        const latestCredits = await fetchCredits(session!.user!.email!)
-        if (costCredits > latestCredits) {
-          alert('积分不足！请联系管理员充值')
-          setLoading(false)
-          return
-        }
-
-        const deductRes = await fetch('/api/auth', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'deductCredits', email: session!.user!.email, credits: costCredits })
-        })
-        const deductData = await deductRes.json()
-        if (!deductData.success) {
-          alert(deductData.error || '积分扣除失败')
-          setLoading(false)
-          return
-        }
-        setCredits(deductData.credits)
-      }
-
+      const requestId = crypto.randomUUID()
       const res = await fetch('/api/tts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, voice, emotion, speed })
+        body: JSON.stringify({ text, voice, emotion, speed, requestId })
       })
       const data = await res.json()
+      if (Number.isFinite(data.credits)) {
+        setCredits(data.credits)
+      } else {
+        setBalanceVersion(v => v + 1)
+      }
 
-      if (data.audio_url) {
+      if (res.ok && data.audio_url) {
         const newItem: AudioItem = {
-          id: Date.now().toString(),
+          id: requestId,
           text,
           url: data.audio_url,
           time: new Date().toISOString(),
           saved: false
         }
         setAudioUrl(data.audio_url)
-        setHistory([newItem, ...history])
+        setHistory(previous => [newItem, ...previous])
       } else {
-        if (!isTest) {
-          await fetch('/api/auth', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action: 'addCredits', email: session!.user!.email, credits: costCredits })
-          })
-          setCredits(prev => prev + costCredits)
-        }
         alert(data.error || '生成失败')
       }
-    } catch (e) {
-      if (!isTest) {
-        await fetch('/api/auth', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'addCredits', email: session!.user!.email, credits: costCredits })
-        })
-        setCredits(prev => prev + costCredits)
-      }
-      alert('生成失败')
+    } catch {
+      setBalanceVersion(v => v + 1)
+      alert('暂时无法确认生成结果，请先核对积分，避免重复提交。')
+    } finally {
+      generating.current = false
+      setLoading(false)
     }
-    setLoading(false)
   }
 
   const saveAudio = (item: AudioItem) => {
@@ -192,7 +166,6 @@ export default function Home() {
 
   const currentVoices = voiceType === 'male' ? MALE_VOICES : FEMALE_VOICES
   const displayList = showSaved ? savedList : history
-  const isTestUser = session?.user?.email === 'test@example.com'
 
   const VoiceCard = ({ v, selected }: { v: { id: string, name: string, preview?: string }, selected: boolean }) => {
     const isPlaying = playingVoice === v.id
@@ -241,7 +214,7 @@ export default function Home() {
     return (
       <div className="min-h-screen bg-[#faf9f5] text-[#1f1e1d]">
         <header className="border-b border-[#e7e2d6] bg-[#faf9f5]/90 backdrop-blur sticky top-0 z-10">
-          <div className="max-w-4xl mx-auto px-6 py-4 flex justify-between items-center">
+          <div className="max-w-4xl mx-auto px-6 py-4 flex flex-wrap gap-2 justify-between items-center">
             <div className="flex items-center gap-3">
               <div className="w-9 h-9 rounded-md bg-[#c96442] flex items-center justify-center">
                 <svg className="w-5 h-5 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -252,10 +225,11 @@ export default function Home() {
                 大师兄的<span className="text-[#c96442]">AI配音坊</span>
               </div>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {isAdmin && <a href="/admin" className="text-sm text-[#b3563a] hover:underline">管理后台</a>}
               <div className="px-3 py-1.5 rounded-full border border-[#e7e2d6] bg-white text-sm text-[#1f1e1d]">
                 <span className="text-[#c96442] mr-1">●</span>
-                {isTestUser ? '∞ 无限' : credits} 积分
+                {isAdmin ? '管理员免扣' : (credits ?? '—') + ' 积分'}
               </div>
               <button
                 onClick={() => setShowSaved(!showSaved)}
@@ -344,10 +318,13 @@ export default function Home() {
                   placeholder="在这里输入要转换为语音的文字…"
                   className="w-full h-44 p-4 bg-[#faf9f5] border border-[#e7e2d6] rounded-lg text-[15px] text-[#1f1e1d] placeholder-[#a8a298] resize-none focus:border-[#c96442] leading-relaxed"
                 />
-                <div className="flex justify-between items-center mt-4">
-                  <div className="flex items-center gap-4 text-sm text-[#6b6862]">
-                    {charCount > 0 && (
-                      <span className="text-[#c96442]">需 {costCredits} 积分</span>
+                <div className="flex flex-wrap gap-3 justify-between items-center mt-4">
+                  <div className="flex flex-wrap items-center gap-3 text-sm text-[#6b6862]">
+                    <span>{charCount} / 1000 字</span>
+                    {overLimit ? (
+                      <span role="alert" className="text-red-700">超出 {charCount - 1000} 字，请分段生成</span>
+                    ) : text.trim() && (
+                      <span className="text-[#c96442]">{isAdmin ? '本次免扣积分' : `需 ${costCredits} 积分`}</span>
                     )}
                     <span className="text-xs text-[#a8a298]" title="MiniMax speech-2.6-hd 旗舰引擎 · 极速高清音质合成">
                       极速高清 · MiniMax 旗舰引擎
@@ -355,7 +332,7 @@ export default function Home() {
                   </div>
                   <button
                     onClick={generateAudio}
-                    disabled={loading || !text.trim()}
+                    disabled={loading || !text.trim() || overLimit || !userId}
                     className="px-6 py-2.5 bg-[#c96442] text-white rounded-full font-medium text-[15px] disabled:opacity-40 disabled:cursor-not-allowed hover:bg-[#b3563a]"
                   >
                     {loading ? (

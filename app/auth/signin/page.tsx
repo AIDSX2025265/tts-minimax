@@ -7,10 +7,8 @@ import { useRouter } from 'next/navigation'
 export default function SignIn() {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
-  const [confirmPassword, setConfirmPassword] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
-  const [isRegister, setIsRegister] = useState(false)
   const router = useRouter()
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -18,62 +16,25 @@ export default function SignIn() {
     setLoading(true)
     setError('')
 
-    if (isRegister) {
-      if (password !== confirmPassword) { setError('两次密码输入不一致'); setLoading(false); return }
-      if (password.length < 6) { setError('密码至少 6 位'); setLoading(false); return }
-
-      // Register via cloud API
-      const res = await fetch('/api/auth', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'register', email, password })
-      })
-      const data = await res.json()
-
-      if (data.error) { setError(data.error); setLoading(false); return }
-
-      // Auto login after register
-      const loginRes = await fetch('/api/auth', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'login', email, password })
-      })
-      const loginData = await loginRes.json()
-
-      if (loginData.success) {
-        localStorage.setItem('tts_email', email)
-        router.push('/')
-      } else { setError('注册成功，登录失败') }
-    } else {
-      // Login via NextAuth to create session
+    try {
       const result = await signIn('credentials', {
-        email,
+        email: email.trim(),
         password,
         redirect: false,
       })
 
-      if (result?.error) {
-        // If NextAuth fails (e.g., missing env vars), fall back to cloud API
-        const res = await fetch('/api/auth', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'login', email, password })
-        })
-        const data = await res.json()
-
-        if (data.success) {
-          localStorage.setItem('tts_email', email)
-          router.push('/')
-        } else {
-          setError(data.error || '登录失败')
-        }
-      } else {
-        // NextAuth signIn succeeded
-        localStorage.setItem('tts_email', email)
-        router.push('/')
+      if (!result?.ok || result.error) {
+        setError('登录失败，请检查邮箱和密码，或稍后再试。')
+        return
       }
+      const callback = new URLSearchParams(window.location.search).get('callbackUrl')
+      const adminUrl = new URL('/admin', window.location.origin).href
+      window.location.assign(callback === '/admin' || callback === adminUrl ? '/admin' : '/')
+    } catch {
+      setError('暂时无法连接登录服务，请稍后再试。')
+    } finally {
+      setLoading(false)
     }
-    setLoading(false)
   }
 
   return (
@@ -87,14 +48,10 @@ export default function SignIn() {
             </svg>
           </div>
           <h1 className="font-serif-display text-3xl font-medium tracking-tight mb-2">
-            {isRegister ? (
-              <>创建你的 <span className="text-[#c96442]">配音坊</span> 账号</>
-            ) : (
-              <>欢迎回来，<span className="text-[#c96442]">大师兄配音坊</span></>
-            )}
+            欢迎回来，<span className="text-[#c96442]">大师兄配音坊</span>
           </h1>
           <p className="text-[#6b6862] text-sm">
-            {isRegister ? '使用 speech-2.6-hd 最新高清模型' : '登录账号继续使用'}
+            登录账号继续使用
           </p>
         </div>
 
@@ -105,6 +62,7 @@ export default function SignIn() {
               <label className="block text-xs font-medium text-[#6b6862] mb-2">邮箱</label>
               <input
                 type="email"
+                autoComplete="username"
                 placeholder="your@email.com"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
@@ -116,28 +74,14 @@ export default function SignIn() {
               <label className="block text-xs font-medium text-[#6b6862] mb-2">密码</label>
               <input
                 type="password"
+                autoComplete="current-password"
                 placeholder="请输入密码"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 className="w-full px-4 py-2.5 bg-[#faf9f5] border border-[#e7e2d6] rounded-lg text-[15px] text-[#1f1e1d] placeholder-[#a8a298] focus:border-[#c96442] focus:outline-none transition"
                 required
-                minLength={6}
               />
             </div>
-            {isRegister && (
-              <div>
-                <label className="block text-xs font-medium text-[#6b6862] mb-2">确认密码</label>
-                <input
-                  type="password"
-                  placeholder="请再次输入密码"
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  className="w-full px-4 py-2.5 bg-[#faf9f5] border border-[#e7e2d6] rounded-lg text-[15px] text-[#1f1e1d] placeholder-[#a8a298] focus:border-[#c96442] focus:outline-none transition"
-                  required
-                  minLength={6}
-                />
-              </div>
-            )}
             {error && (
               <div className="p-3 bg-[#f4e4d9] border border-[#c96442]/40 rounded-lg text-[#c96442] text-sm text-center">
                 {error}
@@ -156,30 +100,11 @@ export default function SignIn() {
                   </svg>
                   处理中…
                 </span>
-              ) : (isRegister ? '注册并登录' : '登录')}
+              ) : '登录'}
             </button>
           </form>
 
-          {/* 切换登录/注册 */}
-          <div className="mt-5 text-center">
-            <button
-              type="button"
-              onClick={() => { setIsRegister(!isRegister); setError(''); }}
-              className="text-sm text-[#6b6862] hover:text-[#c96442] transition"
-            >
-              {isRegister ? '已有账号？立即登录' : '还没有账号？立即注册'}
-            </button>
-          </div>
-
-          {/* 注册时的提示 */}
-          {isRegister && (
-            <div className="mt-5 pt-5 border-t border-[#e7e2d6]">
-              <p className="text-xs text-[#a8a298] text-center leading-relaxed">
-                新用户注册后默认 0 积分<br/>
-                请联系管理员充值后使用
-              </p>
-            </div>
-          )}
+          <p className="mt-5 text-center text-sm text-[#6b6862]">还没有账号？请联系管理员开通。</p>
         </div>
 
         {/* 返回首页 */}
